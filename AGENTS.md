@@ -1,4 +1,4 @@
-# autohotkey-scripts — agent notes
+# autohotkey-scripts repository guidance
 
 A pile of standalone AutoHotkey v2 scripts. Each `.ahk` is independent and uses
 `#SingleInstance Force` so re-launching just hot-swaps the running copy.
