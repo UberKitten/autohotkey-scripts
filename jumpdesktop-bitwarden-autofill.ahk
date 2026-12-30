@@ -18,6 +18,8 @@ SetTitleMatchMode 2
 ; --- State ---
 bwSessionKey := ""
 handledWindows := Map()
+busy := false
+vaultAction := ""
 
 ; --- Tray menu ---
 A_TrayMenu.Delete()
@@ -29,151 +31,129 @@ TraySetIcon("shell32.dll", 48)
 SetTimer(CheckForCredPrompt, 500)
 
 CheckForCredPrompt() {
-    global bwSessionKey, handledWindows
+    global handledWindows, busy, vaultAction
+    if busy || vaultAction
+        return
 
-    ; Find the credential popup
+    for hwnd, isOpen in handledWindows {
+        if !isOpen.Call()
+            handledWindows.Delete(hwnd)
+    }
+
     hwnd := WinExist("Mac Credentials ahk_exe JumpClient.exe")
-    if !hwnd
+    if !hwnd || handledWindows.Has(hwnd)
         return
 
-    ; Skip if already handled
-    if handledWindows.Has(hwnd)
-        return
-
-    ; Mark as handled
-    handledWindows[hwnd] := true
-
-    ; Qt gives us no WinGetText, so get user@host from sibling window title
-    ; The parent/connection window has title like "astra@nyan" or "nyan@nyan"
-    credential := ""
-    wins := WinGetList("ahk_exe JumpClient.exe")
-    for w in wins {
-        t := WinGetTitle(w)
-        ; Match "user@host" pattern but skip "Mac Credentials" and "Jump Desktop"
-        if (t != "" && t != "Mac Credentials" && t != "Jump Desktop" && InStr(t, "@"))  {
-            credential := t
-            break
-        }
+    try {
+        pid := WinGetPID(hwnd)
+        isOpen := WinExist.Bind("Mac Credentials ahk_exe JumpClient.exe ahk_id " hwnd " ahk_pid " pid)
+        connection := FindConnection(hwnd, pid)
+        if !connection || !isOpen.Call()
+            return
+        credential := WinGetTitle(connection)
+        if !InStr(credential, "@") || InStr(credential, '"')
+            return
+    } catch TargetError {
+        return ; A window disappeared during discovery.
     }
 
-    if (credential = "") {
-        handledWindows.Delete(hwnd)
-        return
+    ; Keep even failed attempts claimed until the original dialog closes.
+    handledWindows[hwnd] := isOpen
+    request := {cancelled: false, running: false}
+    busy := request
+    try {
+        current := () => !request.cancelled && isOpen.Call()
+            && WinExist("ahk_id " connection " ahk_pid " pid) && WinGetTitle(connection) == credential
+        Autofill(hwnd, credential, current)
+    } catch {
+        if !request.cancelled && isOpen.Call()
+            TrayTip("Autofill stopped. Reopen the credentials dialog to retry.", "JD-BW AutoFill")
+    } finally {
+        busy := false
+        if vaultAction
+            FinishVaultAction()
     }
-
-    parts := StrSplit(credential, "@")
-    username := parts[1]
-    hostname := parts[2]
-
-    ; Unlock BW vault if needed (retry up to 3 attempts)
-    if (bwSessionKey = "") {
-        attempts := 0
-        while (bwSessionKey = "" && attempts < 3) {
-            attempts++
-            if !UnlockVault() {
-                if (attempts >= 3) {
-                    MsgBox("Failed to unlock vault after 3 attempts.", "JD-BW AutoFill", "Icon!")
-                    handledWindows.Delete(hwnd)
-                    return
-                }
-                result := MsgBox("Wrong password. Try again? (" (3 - attempts) " attempts left)", "JD-BW AutoFill", "YesNo Icon!")
-                if (result = "No") {
-                    handledWindows.Delete(hwnd)
-                    return
-                }
-            }
-        }
-    }
-
-    ; Fetch password from Bitwarden
-    password := GetBWPassword(hostname, username)
-    if (password = "") {
-        MsgBox("No Bitwarden entry found for: " credential, "JD-BW AutoFill", "Icon!")
-        handledWindows.Delete(hwnd)
-        return
-    }
-
-    ; Fill password into the Qt credential dialog
-    FillCredentials(hwnd, password)
-    password := ""
 }
 
-UnlockVault() {
-    global bwSessionKey
+FindConnection(hwnd, pid) {
+    ; Qt exposes the user@host on the connection window, not the dialog.
+    ; Prefer its owner. Never guess between multiple unrelated sessions.
+    owner := DllCall("GetWindow", "ptr", hwnd, "uint", 4, "ptr") ; GW_OWNER
+    candidate := 0
+    for w in WinGetList("ahk_exe JumpClient.exe ahk_pid " pid) {
+        if !InStr(WinGetTitle(w), "@")
+            continue
+        if w = owner
+            return w
+        candidate := candidate ? -1 : w
+    }
+    return candidate > 0 ? candidate : 0
+}
 
-    ; Check if logged in
-    statusResult := RunBWCommand("status")
-    if InStr(statusResult, '"status":"unauthenticated"') {
+Autofill(hwnd, credential, isOpen) {
+    global bwSessionKey, vaultAction
+    if !bwSessionKey && !UnlockVault(isOpen)
+        return
+
+    password := GetBWPassword(credential, isOpen)
+    if vaultAction || !isOpen.Call()
+        return
+    if (password = "") {
+        MsgBox("No Bitwarden entry found for: " credential, "JD-BW AutoFill", "Icon!")
+        return
+    }
+    FillCredentials(hwnd, password, isOpen)
+}
+
+UnlockVault(isOpen) {
+    global bwSessionKey, vaultAction
+    status := RunBWCommand("status", isOpen)
+    if InStr(status, '"status":"unauthenticated"') {
         MsgBox("Bitwarden CLI is not logged in.`nRun 'bw login' in a terminal first.", "JD-BW AutoFill", "Icon!")
         return false
     }
 
-    ; Prompt for master password
-    ib := InputBox("Enter Bitwarden master password:", "JD-BW AutoFill", "Password w300 h130")
-    if (ib.Result != "OK" || ib.Value = "")
-        return false
+    loop 3 {
+        if vaultAction || !isOpen.Call()
+            return false
+        ib := InputBox("Enter Bitwarden master password:", "JD-BW AutoFill", "Password w300 h130")
+        if (ib.Result != "OK" || ib.Value = "")
+            return false
 
-    masterPass := ib.Value
-
-    ; Unlock via stdin pipe — password never on command line
-    sessionKey := ""
-    try {
-        shell := ComObject("WScript.Shell")
-        exec := shell.Exec('bw unlock --raw')
-        exec.StdIn.Write(masterPass)
-        exec.StdIn.Close()
-
-        startTime := A_TickCount
-        while !exec.Status {
-            if (A_TickCount - startTime > 30000) {
-                masterPass := ""
-                MsgBox("Bitwarden unlock timed out.", "JD-BW AutoFill", "Icon!")
-                return false
-            }
-            Sleep(100)
+        try {
+            key := Trim(RunBWCommand("unlock --raw", isOpen, ib.Value), " `t`r`n")
+        } catch BWCommandError {
+            key := ""
+        } finally {
+            ib := ""
         }
-
-        sessionKey := exec.StdOut.ReadAll()
-        errOutput := exec.StdErr.ReadAll()
+        if vaultAction || !isOpen.Call()
+            return false
+        if (key != "") {
+            bwSessionKey := key
+            TrayTip("Vault unlocked", "JD-BW AutoFill")
+            return true
+        }
+        if A_Index = 3 {
+            MsgBox("Failed to unlock vault after 3 attempts.", "JD-BW AutoFill", "Icon!")
+            return false
+        }
+        if MsgBox("Unlock failed. Try again? (" (3 - A_Index) " attempts left)", "JD-BW AutoFill", "YesNo Icon!") != "Yes"
+            return false
     }
-
-    masterPass := ""  ; clear immediately
-
-    if (sessionKey = "" || InStr(sessionKey, "Invalid") || InStr(sessionKey, "error")) {
-        MsgBox("Failed to unlock Bitwarden vault.`nCheck your master password.", "JD-BW AutoFill", "Icon!")
-        return false
-    }
-
-    sessionKey := Trim(sessionKey, " `t`r`n")
-    bwSessionKey := sessionKey
-    sessionKey := ""
-
-    TrayTip("Vault unlocked", "JD-BW AutoFill")
-    return true
 }
 
-GetBWPassword(hostname, username) {
-    global bwSessionKey
-
-    credential := username "@" hostname  ; e.g. "nyan@nyan"
-
-    ; Search by full credential string (matches entry name "nyan@nyan")
-    jsonResult := RunBWCommand('list items --search "' credential '" --session ' bwSessionKey)
-    if (jsonResult != "" && jsonResult != "[]") {
-        password := ParseBWItems(jsonResult, credential)
-        jsonResult := ""
+GetBWPassword(credential, isOpen) {
+    ; Only a completed search can authorize the hostname fallback.
+    for query in [credential, StrSplit(credential, "@")[2]] {
+        json := Trim(RunBWCommand('list items --search "' query '"', isOpen), " `t`r`n")
+        if SubStr(json, 1, 1) != "[" || SubStr(json, -1) != "]"
+            throw Error("Invalid Bitwarden response")
+        password := ParseBWItems(json, credential)
         if (password != "")
             return password
     }
-
-    ; Fall back: search by hostname only
-    jsonResult := RunBWCommand('list items --search "' hostname '" --session ' bwSessionKey)
-    if (jsonResult = "" || jsonResult = "[]")
-        return ""
-
-    password := ParseBWItems(jsonResult, credential)
-    jsonResult := ""
-    return password
+    return ""
 }
 
 ParseBWItems(json, credential) {
@@ -204,68 +184,159 @@ ParseBWItems(json, credential) {
     return ""
 }
 
-RunBWCommand(args) {
-    try {
-        shell := ComObject("WScript.Shell")
-        exec := shell.Exec("bw " args)
+class BWCommandError extends Error {
+}
 
-        startTime := A_TickCount
-        while !exec.Status {
-            if (A_TickCount - startTime > 15000)
-                return ""
-            Sleep(100)
+RunBWCommand(args, isOpen := 0, input := "", timeoutMs := 300000) {
+    global bwSessionKey, vaultAction, busy
+    if isOpen && (vaultAction || !isOpen.Call())
+        throw Error("Request cancelled")
+
+    ; The Chocolatey shim launches bw, which can launch desktop_proxy.
+    ; Start suspended so the entire tree belongs to our kill-on-close job
+    ; before any helper can run. Never terminate a shared Hello broker.
+    job := stdinR := stdinW := stdoutR := stdoutW := stderr := process := thread := 0
+    if busy && isOpen
+        busy.running := true
+    try {
+        job := DllCall("CreateJobObjectW", "ptr", 0, "ptr", 0, "ptr")
+        limits := Buffer(A_PtrSize = 8 ? 144 : 112, 0)
+        NumPut("uint", 0x2000, limits, 16) ; JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if !job || !DllCall("SetInformationJobObject", "ptr", job, "int", 9, "ptr", limits, "uint", limits.Size)
+            throw OSError()
+
+        ; Only the child's ends of the pipes are inheritable.
+        if !DllCall("CreatePipe", "ptr*", &stdinR, "ptr*", &stdinW, "ptr", 0, "uint", 65536)
+            || !DllCall("CreatePipe", "ptr*", &stdoutR, "ptr*", &stdoutW, "ptr", 0, "uint", 0)
+            throw OSError()
+        stderr := DllCall("CreateFileW", "str", "NUL", "uint", 0x40000000, "uint", 3, "ptr", 0, "uint", 3, "uint", 0, "ptr", 0, "ptr")
+        if stderr = -1
+            throw OSError()
+        for handle in [stdinR, stdoutW, stderr] {
+            if !DllCall("SetHandleInformation", "ptr", handle, "uint", 1, "uint", 1)
+                throw OSError()
         }
 
-        return exec.StdOut.ReadAll()
-    } catch {
-        return ""
+        si := Buffer(A_PtrSize = 8 ? 104 : 68, 0) ; STARTUPINFO
+        NumPut("uint", si.Size, si)
+        NumPut("uint", 0x100, si, A_PtrSize = 8 ? 60 : 44) ; STARTF_USESTDHANDLES
+        NumPut("ptr", stdinR, "ptr", stdoutW, "ptr", stderr, si, si.Size - 3 * A_PtrSize)
+        pi := Buffer(2 * A_PtrSize + 8, 0)
+        cmd := "bw.exe " args
+        previous := EnvGet("BW_SESSION")
+        try {
+            EnvSet("BW_SESSION", bwSessionKey)
+            if !DllCall("CreateProcessW", "ptr", 0, "str", cmd, "ptr", 0, "ptr", 0, "int", true,
+                "uint", 0x08000004, "ptr", 0, "ptr", 0, "ptr", si, "ptr", pi)
+                throw OSError()
+            process := NumGet(pi, 0, "ptr")
+            thread := NumGet(pi, A_PtrSize, "ptr")
+        } finally {
+            EnvSet("BW_SESSION", previous)
+        }
+        if !DllCall("AssignProcessToJobObject", "ptr", job, "ptr", process) {
+            DllCall("TerminateProcess", "ptr", process, "uint", 1)
+            throw Error("Cannot supervise Bitwarden")
+        }
+        DllCall("CloseHandle", "ptr", stdoutW)
+        stdoutW := 0
+        if DllCall("ResumeThread", "ptr", thread, "int") = -1
+            throw OSError()
+        if (input != "") {
+            bytes := Buffer(StrPut(input, "UTF-8"))
+            StrPut(input, bytes, "UTF-8")
+            if bytes.Size > 65536 || !DllCall("WriteFile", "ptr", stdinW, "ptr", bytes, "uint", bytes.Size - 1, "uint*", &written := 0, "ptr", 0)
+                || written != bytes.Size - 1
+                throw Error("Cannot write Bitwarden input")
+            bytes := input := ""
+        }
+        DllCall("CloseHandle", "ptr", stdinW)
+        stdinW := 0
+
+        ; Drain while running: a full stdout pipe can otherwise block exit.
+        output := Buffer(4096)
+        size := 0
+        start := DllCall("GetTickCount64", "uint64")
+        loop {
+            if isOpen && (vaultAction || !isOpen.Call())
+                throw Error("Request cancelled")
+            if DllCall("GetTickCount64", "uint64") - start >= timeoutMs
+                throw Error("Bitwarden timed out")
+            done := DllCall("WaitForSingleObject", "ptr", process, "uint", 0) = 0
+            if !DllCall("PeekNamedPipe", "ptr", stdoutR, "ptr", 0, "uint", 0, "ptr", 0, "uint*", &available := 0, "ptr", 0)
+                && A_LastError != 109 ; ERROR_BROKEN_PIPE
+                throw OSError()
+            if available {
+                if size + available > output.Size
+                    output.Size := Max(output.Size * 2, size + available)
+                if !DllCall("ReadFile", "ptr", stdoutR, "ptr", output.Ptr + size, "uint", available, "uint*", &count := 0, "ptr", 0)
+                    throw OSError()
+                size += count
+            } else if done
+                break
+            else
+                Sleep(100)
+        }
+        if !DllCall("GetExitCodeProcess", "ptr", process, "uint*", &code := 0) || code
+            throw BWCommandError("Bitwarden command failed")
+        return size ? StrGet(output, size, "UTF-8") : ""
+    } finally {
+        for handle in [job, thread, process, stdinR, stdinW, stdoutR, stdoutW, stderr] {
+            if handle && handle != -1
+                DllCall("CloseHandle", "ptr", handle)
+        }
+        if busy && isOpen
+            busy.running := false
     }
 }
 
-FillCredentials(hwnd, password) {
-    ; Qt exposes no controls to AHK, so we use keyboard navigation:
-    ; 1. Activate the credential window
-    ; 2. Tab to the password field (username is first, password is second)
-    ; 3. Type the password via SendInput
-    ; 4. Press Enter to submit (clicks OK)
-
+FillCredentials(hwnd, password, isOpen) {
+    global vaultAction
     WinActivate(hwnd)
-    WinWaitActive(hwnd, , 2)
+    if !WinWaitActive(hwnd, , 2)
+        return
     Sleep(200)
-
-    ; Password field is already focused by default
-    ; Type the password (raw mode to handle special chars)
+    if vaultAction || !isOpen.Call() || !WinActive(hwnd)
+        return
     SendInput("{Raw}" password)
     Sleep(100)
-
-    ; Press Enter to click OK
-    SendInput("{Enter}")
+    if !vaultAction && isOpen.Call() && WinActive(hwnd)
+        SendInput("{Enter}")
 }
 
 LockVault(*) {
-    global bwSessionKey
-    if (bwSessionKey != "") {
-        RunBWCommand("lock")
-        bwSessionKey := ""
-        TrayTip("Vault locked", "JD-BW AutoFill")
-    }
+    RequestVaultAction("lock")
 }
 
 ExitScript(*) {
-    global bwSessionKey
-    if (bwSessionKey != "") {
-        RunBWCommand("lock")
-        bwSessionKey := ""
-    }
-    ExitApp()
+    RequestVaultAction("exit")
 }
 
-; Clean up handled windows that no longer exist
-SetTimer(CleanupHandled, 5000)
-CleanupHandled() {
-    global handledWindows
-    for hwnd, _ in handledWindows {
-        if !WinExist(hwnd)
-            handledWindows.Delete(hwnd)
+RequestVaultAction(action) {
+    global busy, vaultAction
+    if busy
+        busy.cancelled := true
+    pending := vaultAction
+    if pending != "exit"
+        vaultAction := action
+    ; Only defer while a worker owns the pipes, not during a modal prompt.
+    if !pending && (!busy || !busy.running)
+        FinishVaultAction()
+}
+
+FinishVaultAction() {
+    global bwSessionKey, vaultAction
+    try {
+        if (bwSessionKey != "") {
+            RunBWCommand("lock", 0, "", 15000)
+            TrayTip("Vault locked", "JD-BW AutoFill")
+        }
+    } catch {
+        TrayTip("Bitwarden lock failed.", "JD-BW AutoFill")
+    } finally {
+        bwSessionKey := ""
+        if vaultAction = "exit"
+            ExitApp()
+        vaultAction := ""
     }
 }
